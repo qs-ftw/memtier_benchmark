@@ -47,6 +47,7 @@ enum PROTOCOL_TYPE {
     PROTOCOL_RESP3,
     PROTOCOL_MEMCACHE_TEXT,
     PROTOCOL_MEMCACHE_BINARY,
+    PROTOCOL_VEMB_V16,
 };
 
 struct benchmark_config {
@@ -88,6 +89,7 @@ struct benchmark_config {
     unsigned long long key_maximum;
     double key_stddev;
     double key_median;
+    double key_zipfian_s;
     const char *key_pattern;
     unsigned int reconnect_interval;
     int multi_key_get;
@@ -104,6 +106,10 @@ struct benchmark_config {
     bool cluster_mode;
     struct arbitrary_command_list* arbitrary_commands;
     const char *hdr_prefix;
+    uint32_t vemb_v16_dim;
+    bool     vemb_v16_vsim;
+    bool     vemb_v16_vrem;
+    const char *vemb_v16_endpoints;
     unsigned int request_rate;
     unsigned int request_per_interval;
     unsigned int request_interval_microsecond;

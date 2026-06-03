@@ -22,6 +22,7 @@
 #include <event2/buffer.h>
 #include <vector>
 #include "memtier_benchmark.h"
+#include "vemb_v16_protocol.h"
 
 enum mbulk_element_type {
     mbulk_element_mbulk_size,
@@ -198,6 +199,61 @@ public:
     virtual int write_arbitrary_command(const char *val, int val_len) = 0;
 
     struct protocol_response* get_response(void) { return &m_last_response; }
+};
+
+class vemb_v16_protocol : public abstract_protocol {
+protected:
+    uint64_t m_channel_id;
+    uint32_t m_req_id;
+    uint32_t m_dim;
+    uint32_t m_max_vectors;
+
+    /* warm region (mmap'd once per connection), aligned with benchmark */
+    uint8_t *m_warm_mapping_addr;
+    size_t   m_warm_mapping_bytes;
+    uint8_t *m_warm_mapped_addr;
+    uint64_t m_warm_region_bytes;
+
+    /* VSIM mode: when true, GET sends VSIM_INLINE instead of VEMB_HANDLE */
+    bool m_vsim_mode;
+    float *m_vsim_query_vector;
+    uint8_t *m_vsim_req_template;   /* pre-built VSIM request template (hdr + req) */
+    size_t m_vsim_req_template_size;
+
+    /* VREM mode: when true, SET sends VREM instead of VADD (delete by key) */
+    bool m_vrem_mode;
+
+public:
+    vemb_v16_protocol(uint32_t dim = VEMB_V16_DEFAULT_DIM,
+                      uint32_t max_vectors = VEMB_V16_DEFAULT_MAX_VECTORS);
+    virtual ~vemb_v16_protocol();
+    virtual abstract_protocol* clone(void);
+
+    void set_vsim_mode(bool enable);
+    void set_vrem_mode(bool enable);
+    void set_dim(uint32_t dim);
+    void build_vsim_template(void);
+
+    virtual int select_db(int db);
+    virtual int authenticate(const char *credentials);
+    virtual int configure_protocol(enum PROTOCOL_TYPE type);
+    virtual int write_command_cluster_slots();
+    virtual int write_command_set(const char *key, int key_len, const char *value, int value_len, int expiry, unsigned int offset);
+    virtual int write_command_get(const char *key, int key_len, unsigned int offset);
+    virtual int write_command_multi_get(const keylist *keylist);
+    virtual int write_command_wait(unsigned int num_slaves, unsigned int timeout);
+    virtual int parse_response();
+
+    virtual bool format_arbitrary_command(arbitrary_command &cmd);
+    virtual int write_arbitrary_command(const command_arg *arg);
+    virtual int write_arbitrary_command(const char *val, int val_len);
+
+    int write_hello(void);
+    int parse_welcome(void);
+
+private:
+    int open_warm_region(const vemb_v16_channel_desc_t *desc);
+    void close_warm_region(void);
 };
 
 class abstract_protocol *protocol_factory(enum PROTOCOL_TYPE type);

@@ -105,13 +105,17 @@ inline timeval timeval_factorial_average(timeval a, timeval b, unsigned int weig
 {
     timeval tv;
     double factor = ((double)weight - 1) / weight;
-    tv.tv_sec   = factor * a.tv_sec  + (double)b.tv_sec  / weight ;
-    tv.tv_usec  = factor * a.tv_usec + (double)b.tv_usec / weight ;
+    double a_usec = (double)a.tv_sec * 1000000.0 + (double)a.tv_usec;
+    double b_usec = (double)b.tv_sec * 1000000.0 + (double)b.tv_usec;
+    double result_usec = factor * a_usec + b_usec / weight;
+    tv.tv_sec = (long)(result_usec / 1000000.0);
+    tv.tv_usec = (long)(result_usec - (double)tv.tv_sec * 1000000.0);
     return (tv);
 }
 
 run_stats::run_stats(benchmark_config *config) :
            m_config(config),
+           m_n_merged(0),
            m_totals(),
            m_cur_stats(0)
 {
@@ -788,9 +792,11 @@ void run_stats::aggregate_average(const std::vector<run_stats>& all_stats)
 void run_stats::merge(const run_stats& other, int iteration)
 {
     bool new_stats = false;
+    (void)iteration;
 
-    m_start_time = timeval_factorial_average( m_start_time, other.m_start_time, iteration );
-    m_end_time =   timeval_factorial_average( m_end_time,   other.m_end_time,   iteration );
+    m_n_merged++;
+    m_start_time = timeval_factorial_average( m_start_time, other.m_start_time, m_n_merged );
+    m_end_time =   timeval_factorial_average( m_end_time,   other.m_end_time,   m_n_merged );
 
     // aggregate the one_second_stats vectors. this is not efficient
     // but it's not really important (small numbers, not realtime)

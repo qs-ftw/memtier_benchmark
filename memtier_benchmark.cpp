@@ -102,6 +102,7 @@ static const char * get_protocol_name(enum PROTOCOL_TYPE type) {
     else if (type == PROTOCOL_RESP3) return "resp3";
     else if (type == PROTOCOL_MEMCACHE_TEXT) return "memcache_text";
     else if (type == PROTOCOL_MEMCACHE_BINARY) return "memcache_binary";
+    else if (type == PROTOCOL_VEMB_V16) return "vemb_v16";
     else return "none";
 }
 
@@ -151,6 +152,7 @@ static void config_print(FILE *file, struct benchmark_config *cfg)
         "key_pattern = %s\n"
         "key_stddev = %f\n"
         "key_median = %f\n"
+        "key_zipfian_s = %f\n"
         "reconnect_interval = %u\n"
         "multi_key_get = %u\n"
         "authenticate = %s\n"
@@ -201,6 +203,7 @@ static void config_print(FILE *file, struct benchmark_config *cfg)
         cfg->key_pattern,
         cfg->key_stddev,
         cfg->key_median,
+        cfg->key_zipfian_s,
         cfg->reconnect_interval,
         cfg->multi_key_get,
         cfg->authenticate ? cfg->authenticate : "",
@@ -299,6 +302,8 @@ static void config_init_defaults(struct benchmark_config *cfg)
     }
     if (!cfg->key_pattern)
         cfg->key_pattern = "R:R";
+    if (!cfg->key_zipfian_s)
+        cfg->key_zipfian_s = 0.99;
     if (!cfg->data_size_pattern)
         cfg->data_size_pattern = "R";
     if (cfg->requests == (unsigned long long)-1) {
@@ -400,6 +405,7 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         o_key_pattern,
         o_key_stddev,
         o_key_median,
+        o_key_zipfian_s,
         o_show_config,
         o_hide_histogram,
         o_print_percentiles,
@@ -419,6 +425,10 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         o_command,
         o_command_key_pattern,
         o_command_ratio,
+        o_vemb_v16_dim,
+        o_vemb_v16_vsim,
+        o_vemb_v16_vrem,
+        o_vemb_v16_endpoints,
         o_tls,
         o_tls_cert,
         o_tls_key,
@@ -481,6 +491,7 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         { "key-pattern",                1, 0, o_key_pattern },
         { "key-stddev",                 1, 0, o_key_stddev },
         { "key-median",                 1, 0, o_key_median },
+        { "key-zipfian-s",            1, 0, o_key_zipfian_s },
         { "reconnect-interval",         1, 0, o_reconnect_interval },
         { "multi-key-get",              1, 0, o_multi_key_get },
         { "authenticate",               1, 0, 'a' },
@@ -496,6 +507,10 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         { "command",                    1, 0, o_command },
         { "command-key-pattern",        1, 0, o_command_key_pattern },
         { "command-ratio",              1, 0, o_command_ratio },
+        { "vemb-v16-dim",               1, 0, o_vemb_v16_dim },
+        { "vemb-v16-vsim",              0, 0, o_vemb_v16_vsim },
+        { "vemb-v16-vrem",              0, 0, o_vemb_v16_vrem },
+        { "vemb-v16-endpoints",         1, 0, o_vemb_v16_endpoints },
         { "rate-limiting",              1, 0, o_rate_limiting },
         { NULL,                         0, 0, 0 }
     };
@@ -549,6 +564,8 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
                         cfg->protocol = PROTOCOL_MEMCACHE_TEXT;
                     } else if (strcmp(optarg, "memcache_binary") == 0) {
                         cfg->protocol = PROTOCOL_MEMCACHE_BINARY;
+                    } else if (strcmp(optarg, "vemb_v16") == 0) {
+                        cfg->protocol = PROTOCOL_VEMB_V16;
                     } else {
                         fprintf(stderr, "error: supported protocols are 'memcache_text', 'memcache_binary', 'redis', 'resp2' and resp3'.\n");
                         return -1;
@@ -746,6 +763,14 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
                         return -1;
                     }
                     break;
+                case o_key_zipfian_s:
+                    endptr = NULL;
+                    cfg->key_zipfian_s = strtod(optarg, &endptr);
+                    if (cfg->key_zipfian_s <= 0 || !endptr || *endptr != '\0') {
+                        fprintf(stderr, "error: key-zipfian-s must be greater than zero.\n");
+                        return -1;
+                    }
+                    break;
                 case o_key_pattern:
                     cfg->key_pattern = optarg;
 
@@ -753,12 +778,14 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
                         (cfg->key_pattern[key_pattern_set] != 'R' &&
                          cfg->key_pattern[key_pattern_set] != 'S' &&
                          cfg->key_pattern[key_pattern_set] != 'G' &&
-                         cfg->key_pattern[key_pattern_set] != 'P') ||
+                         cfg->key_pattern[key_pattern_set] != 'P' &&
+                         cfg->key_pattern[key_pattern_set] != 'Z') ||
                         (cfg->key_pattern[key_pattern_get] != 'R' &&
                          cfg->key_pattern[key_pattern_get] != 'S' &&
                          cfg->key_pattern[key_pattern_get] != 'G' &&
-                         cfg->key_pattern[key_pattern_get] != 'P')) {
-                        fprintf(stderr, "error: key-pattern must be in the format of [S/R/G/P]:[S/R/G/P].\n");
+                         cfg->key_pattern[key_pattern_get] != 'P' &&
+                         cfg->key_pattern[key_pattern_get] != 'Z')) {
+                        fprintf(stderr, "error: key-pattern must be in the format of [S/R/G/P/Z]:[S/R/G/P/Z].\n");
                         return -1;
                     }
 
@@ -855,6 +882,18 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
                     }
                     break;
                 }
+                case o_vemb_v16_dim:
+                    cfg->vemb_v16_dim = (uint32_t)strtoul(optarg, NULL, 10);
+                    break;
+                case o_vemb_v16_vsim:
+                    cfg->vemb_v16_vsim = true;
+                    break;
+                case o_vemb_v16_vrem:
+                    cfg->vemb_v16_vrem = true;
+                    break;
+                case o_vemb_v16_endpoints:
+                    cfg->vemb_v16_endpoints = optarg;
+                    break;
                 case o_command_ratio: {
                     if (cfg->arbitrary_commands->size() == 0) {
                         fprintf(stderr, "error: no arbitrary command found.\n");
@@ -1045,6 +1084,12 @@ void usage() {
             "      --key-median               The median point used in the Gaussian distribution\n"
             "                                 (default is the center of the key range)\n"
             "\n"
+            "VEMB V16 Options:\n"
+            "      --vemb-v16-dim=DIM         Vector dimension for vemb_v16 protocol (default: 0)\n"
+            "      --vemb-v16-vsim            Use VSIM_INLINE instead of VEMB_HANDLE for vemb_v16 reads\n"
+            "      --vemb-v16-vrem            Use VREM instead of VADD for vemb_v16 writes (SET path)\n"
+            "      --vemb-v16-endpoints=LIST  Comma-separated host:port list for multi-endpoint VEMB routing\n"
+            "\n"
             "WAIT Options:\n"
             "      --wait-ratio=RATIO         Set:Wait ratio (default is no WAIT commands - 1:0)\n"
             "      --num-slaves=RANGE         WAIT for a random number of slaves in the specified range\n"
@@ -1072,6 +1117,13 @@ struct cg_thread {
     {
         m_protocol = protocol_factory(m_config->protocol);
         assert(m_protocol != NULL);
+
+        if (m_config->protocol == PROTOCOL_VEMB_V16) {
+            vemb_v16_protocol *vp = (vemb_v16_protocol*)m_protocol;
+            if (m_config->vemb_v16_dim > 0) vp->set_dim(m_config->vemb_v16_dim);
+            if (m_config->vemb_v16_vsim) vp->set_vsim_mode(true);
+            if (m_config->vemb_v16_vrem) vp->set_vrem_mode(true);
+        }
 
         m_cg = new client_group(m_config, m_protocol, m_obj_gen);
     }
@@ -1600,6 +1652,9 @@ int main(int argc, char *argv[])
             usage();
         }
         obj_gen->set_key_distribution(cfg.key_stddev, cfg.key_median);
+    }
+    if (cfg.protocol == PROTOCOL_VEMB_V16 && cfg.vemb_v16_dim > 0) {
+        obj_gen->set_vector_dim(cfg.vemb_v16_dim);
     }
     obj_gen->set_expiry_range(cfg.expiry_range.min, cfg.expiry_range.max);
 

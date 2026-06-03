@@ -23,6 +23,11 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
 #ifdef HAVE_ASSERT_H
 #include <assert.h>
 #endif
@@ -30,6 +35,8 @@
 #include "protocol.h"
 #include "memtier_benchmark.h"
 #include "libmemcached_protocol/binary.h"
+
+#include "../hpc-redis/clients/c/vemb_v16_client_sdk.h"
 
 /////////////////////////////////////////////////////////////////////////
 
@@ -1246,6 +1253,401 @@ int memcache_binary_protocol::write_arbitrary_command(const char *val, int val_l
 
 /////////////////////////////////////////////////////////////////////////
 
+
+/////////////////////////////////////////////////////////////////////////
+// VEMB V16 TCP Protocol Implementation
+/////////////////////////////////////////////////////////////////////////
+
+
+vemb_v16_protocol::vemb_v16_protocol(uint32_t dim, uint32_t max_vectors)
+    : m_channel_id(0), m_req_id(1), m_dim(dim), m_max_vectors(max_vectors),
+      m_warm_mapping_addr(NULL), m_warm_mapping_bytes(0),
+      m_warm_mapped_addr(NULL), m_warm_region_bytes(0),
+      m_vsim_mode(false), m_vsim_query_vector(NULL),
+      m_vsim_req_template(NULL), m_vsim_req_template_size(0),
+      m_vrem_mode(false)
+{
+}
+
+vemb_v16_protocol::~vemb_v16_protocol()
+{
+    close_warm_region();
+    if (m_vsim_query_vector) {
+        free(m_vsim_query_vector);
+        m_vsim_query_vector = NULL;
+    }
+    if (m_vsim_req_template) {
+        free(m_vsim_req_template);
+        m_vsim_req_template = NULL;
+        m_vsim_req_template_size = 0;
+    }
+}
+
+void vemb_v16_protocol::build_vsim_template(void)
+{
+    if (!m_vsim_mode || !m_vsim_query_vector || m_channel_id == 0 || m_dim == 0)
+        return;
+
+    uint32_t vector_bytes = m_dim * sizeof(float);
+    uint32_t payload_len = (uint32_t)vemb_v16_req_inline_len(vector_bytes);
+    size_t total = sizeof(vemb_v16_net_hdr_t) + payload_len;
+
+    if (m_vsim_req_template) {
+        free(m_vsim_req_template);
+    }
+    m_vsim_req_template = (uint8_t *)malloc(total);
+    if (!m_vsim_req_template) {
+        m_vsim_req_template_size = 0;
+        return;
+    }
+    m_vsim_req_template_size = total;
+
+    /* Use SDK serializer with dummy key; req_id/key/key_hash patched per-request */
+    ssize_t len = vemb_v16_serialize_vsim_inline(m_vsim_req_template, total,
+                                                 m_channel_id, 0,
+                                                 "", 0,
+                                                 m_vsim_query_vector, m_dim);
+    if ((size_t)len != total) {
+        free(m_vsim_req_template);
+        m_vsim_req_template = NULL;
+        m_vsim_req_template_size = 0;
+    }
+}
+
+void vemb_v16_protocol::set_vsim_mode(bool enable)
+{
+    m_vsim_mode = enable;
+    if (enable && m_dim > 0 && !m_vsim_query_vector) {
+        m_vsim_query_vector = (float *)malloc(m_dim * sizeof(float));
+        if (m_vsim_query_vector) {
+            for (uint32_t i = 0; i < m_dim; i++) {
+                m_vsim_query_vector[i] = 0.1f;
+            }
+        }
+    }
+    if (!enable && m_vsim_req_template) {
+        free(m_vsim_req_template);
+        m_vsim_req_template = NULL;
+        m_vsim_req_template_size = 0;
+    }
+    if (enable) {
+        build_vsim_template();
+    }
+}
+
+void vemb_v16_protocol::set_vrem_mode(bool enable)
+{
+    m_vrem_mode = enable;
+}
+
+void vemb_v16_protocol::set_dim(uint32_t dim)
+{
+    if (dim == m_dim || dim == 0) return;
+    m_dim = dim;
+    if (m_vsim_query_vector) {
+        float *nv = (float *)realloc(m_vsim_query_vector, m_dim * sizeof(float));
+        if (nv) {
+            m_vsim_query_vector = nv;
+            for (uint32_t i = 0; i < m_dim; i++) {
+                m_vsim_query_vector[i] = 0.1f;
+            }
+        }
+    }
+    /* dim changed: rebuild template */
+    if (m_vsim_req_template) {
+        free(m_vsim_req_template);
+        m_vsim_req_template = NULL;
+        m_vsim_req_template_size = 0;
+    }
+    if (m_vsim_mode) {
+        build_vsim_template();
+    }
+}
+
+abstract_protocol* vemb_v16_protocol::clone(void)
+{
+    vemb_v16_protocol *p = new vemb_v16_protocol(m_dim, m_max_vectors);
+    p->set_vsim_mode(m_vsim_mode);
+    return p;
+}
+
+void vemb_v16_protocol::close_warm_region(void)
+{
+    vemb_v16_close_warm_region(m_warm_mapping_addr, m_warm_mapping_bytes);
+    m_warm_mapping_addr = NULL;
+    m_warm_mapping_bytes = 0;
+    m_warm_mapped_addr = NULL;
+    m_warm_region_bytes = 0;
+}
+
+int vemb_v16_protocol::open_warm_region(const vemb_v16_channel_desc_t *desc)
+{
+    if (!desc || !desc->vector_region_name[0])
+        return -1;
+
+    close_warm_region();
+
+    void *mapping_addr = NULL;
+    size_t mapping_bytes = 0;
+    void *mapped_addr = NULL;
+    uint64_t region_bytes = 0;
+
+    if (vemb_v16_open_warm_region(desc, &mapping_addr, &mapping_bytes,
+                                  &mapped_addr, &region_bytes) != 0) {
+        return -1;
+    }
+
+    m_warm_region_bytes = region_bytes;
+    m_warm_mapping_bytes = mapping_bytes;
+    m_warm_mapping_addr = (uint8_t *)mapping_addr;
+    m_warm_mapped_addr = (uint8_t *)mapped_addr;
+    return 0;
+}
+
+int vemb_v16_protocol::select_db(int db)
+{
+    (void)db;
+    return 0;  // VEMB does not support SELECT DB
+}
+
+int vemb_v16_protocol::authenticate(const char *credentials)
+{
+    (void)credentials;
+    return 0;  // VEMB does not support AUTH
+}
+
+int vemb_v16_protocol::configure_protocol(enum PROTOCOL_TYPE type)
+{
+    (void)type;
+    return 0;
+}
+
+int vemb_v16_protocol::write_command_cluster_slots()
+{
+    return 0;  // VEMB does not support CLUSTER SLOTS
+}
+
+int vemb_v16_protocol::write_hello(void)
+{
+    char buf[64];
+    ssize_t len = vemb_v16_serialize_hello(buf, sizeof(buf), m_dim, 0);
+    if (len < 0) return -1;
+    evbuffer_add(m_write_buf, buf, (size_t)len);
+    return (int)len;
+}
+
+int vemb_v16_protocol::parse_welcome(void)
+{
+    size_t avail = evbuffer_get_length(m_read_buf);
+    if (avail == 0)
+        return 0;
+
+    const uint8_t *data = evbuffer_pullup(m_read_buf, -1);
+    if (!data)
+        return -1;
+
+    vemb_v16_channel_desc_t desc;
+    ssize_t consumed = vemb_v16_parse_welcome(data, avail, &desc);
+    if (consumed == 0)
+        return 0;
+    if (consumed < 0)
+        return -1;
+
+    evbuffer_drain(m_read_buf, (size_t)consumed);
+
+    m_channel_id = desc.channel_id;
+    build_vsim_template();
+
+    /* The benchmark client sends vectors inline (VADD) and receives them
+     * inline (VEMB/VSIM), so the warm-region mmap is not required here.
+     * Skipping it avoids a ~157MB mapping per connection, which becomes
+     * prohibitive with many threads/endpoints. */
+    (void)desc;
+
+    return 1;
+}
+
+int vemb_v16_protocol::write_command_set(const char *key, int key_len,
+                                         const char *value, int value_len,
+                                         int expiry, unsigned int offset)
+{
+    (void)expiry;
+    (void)offset;
+    (void)value_len;
+
+    uint32_t actual_key_len = (key_len < (int)VEMB_V16_MAX_KEY_LEN)
+        ? (uint32_t)key_len : VEMB_V16_MAX_KEY_LEN - 1;
+
+    if (m_vrem_mode) {
+        uint32_t payload_len = (uint32_t)vemb_v16_req_handle_len();
+        size_t total = sizeof(vemb_v16_net_hdr_t) + payload_len;
+
+        if (evbuffer_expand(m_write_buf, total) != 0)
+            return -1;
+
+        struct evbuffer_iovec vec[1];
+        if (evbuffer_reserve_space(m_write_buf, total, vec, 1) < 1)
+            return -1;
+
+        ssize_t len = vemb_v16_serialize_vrem(vec[0].iov_base, vec[0].iov_len,
+                                              m_channel_id, m_req_id++,
+                                              key, actual_key_len);
+        if (len < 0)
+            return -1;
+
+        vec[0].iov_len = (size_t)len;
+        evbuffer_commit_space(m_write_buf, vec, 1);
+        return (int)len;
+    }
+
+    uint32_t vector_bytes = m_dim * sizeof(float);
+    uint32_t payload_len = (uint32_t)vemb_v16_req_inline_len(vector_bytes);
+    size_t total = sizeof(vemb_v16_net_hdr_t) + payload_len;
+
+    if (evbuffer_expand(m_write_buf, total) != 0)
+        return -1;
+
+    struct evbuffer_iovec vec[1];
+    if (evbuffer_reserve_space(m_write_buf, total, vec, 1) < 1)
+        return -1;
+
+    ssize_t len = vemb_v16_serialize_vadd(vec[0].iov_base, vec[0].iov_len,
+                                          m_channel_id, m_req_id++,
+                                          key, actual_key_len,
+                                          (const float *)value, m_dim);
+    if (len < 0)
+        return -1;
+
+    vec[0].iov_len = (size_t)len;
+    evbuffer_commit_space(m_write_buf, vec, 1);
+    return (int)len;
+}
+
+int vemb_v16_protocol::write_command_get(const char *key, int key_len,
+                                         unsigned int offset)
+{
+    (void)offset;
+
+    uint32_t actual_key_len = (key_len < (int)VEMB_V16_MAX_KEY_LEN)
+        ? (uint32_t)key_len : VEMB_V16_MAX_KEY_LEN - 1;
+
+    if (m_vsim_mode && m_vsim_req_template && m_vsim_req_template_size > 0) {
+        if (evbuffer_expand(m_write_buf, m_vsim_req_template_size) != 0)
+            return -1;
+
+        struct evbuffer_iovec vec[1];
+        if (evbuffer_reserve_space(m_write_buf, m_vsim_req_template_size, vec, 1) < 1)
+            return -1;
+
+        char *p = (char *)vec[0].iov_base;
+        memcpy(p, m_vsim_req_template, m_vsim_req_template_size);
+
+        vemb_v16_net_hdr_t *hdr = (vemb_v16_net_hdr_t *)p;
+        hdr->req_id = m_req_id++;
+
+        vemb_v16_req_t *req = (vemb_v16_req_t *)(p + sizeof(*hdr));
+        req->req_id = hdr->req_id;
+        req->key_len = actual_key_len;
+        memcpy(req->key, key, actual_key_len);
+        req->key_hash = vemb_v16_murmur3(req->key, actual_key_len);
+
+        vec[0].iov_len = m_vsim_req_template_size;
+        evbuffer_commit_space(m_write_buf, vec, 1);
+        return (int)m_vsim_req_template_size;
+    }
+
+    uint32_t payload_len = (uint32_t)vemb_v16_req_handle_len();
+    size_t total = sizeof(vemb_v16_net_hdr_t) + payload_len;
+
+    if (evbuffer_expand(m_write_buf, total) != 0)
+        return -1;
+
+    struct evbuffer_iovec vec[1];
+    if (evbuffer_reserve_space(m_write_buf, total, vec, 1) < 1)
+        return -1;
+
+    ssize_t len = vemb_v16_serialize_vemb_inline(vec[0].iov_base, vec[0].iov_len,
+                                                  m_channel_id, m_req_id++,
+                                                  key, actual_key_len, m_dim);
+    if (len < 0)
+        return -1;
+
+    vec[0].iov_len = (size_t)len;
+    evbuffer_commit_space(m_write_buf, vec, 1);
+    return (int)len;
+}
+
+int vemb_v16_protocol::write_command_multi_get(const keylist *keylist)
+{
+    (void)keylist;
+    assert(0);
+    return -1;
+}
+
+int vemb_v16_protocol::write_command_wait(unsigned int num_slaves,
+                                           unsigned int timeout)
+{
+    (void)num_slaves;
+    (void)timeout;
+    return 0;
+}
+
+int vemb_v16_protocol::parse_response()
+{
+    m_last_response.clear();
+
+    size_t avail = evbuffer_get_length(m_read_buf);
+    if (avail == 0)
+        return 0;
+
+    const uint8_t *data = evbuffer_pullup(m_read_buf, -1);
+    if (!data)
+        return -1;
+
+    vemb_v16_resp_t resp;
+    size_t inline_bytes = 0;
+    ssize_t consumed = vemb_v16_parse_response(data, avail, &resp, &inline_bytes);
+    if (consumed == 0)
+        return 0;
+    if (consumed < 0)
+        return -1;
+
+    (void)inline_bytes;  /* inline vector is already included in consumed bytes */
+
+    if (resp.status == VEMB_V16_STATUS_OK) {
+        m_last_response.incr_hits();
+    } else if (resp.status == VEMB_V16_STATUS_NOT_FOUND) {
+        // miss: no hit count
+    } else {
+        m_last_response.set_error();
+    }
+
+    evbuffer_drain(m_read_buf, (size_t)consumed);
+    m_last_response.set_total_len((unsigned int)consumed);
+    return 1;
+}
+
+bool vemb_v16_protocol::format_arbitrary_command(arbitrary_command &cmd)
+{
+    (void)cmd;
+    return false;
+}
+
+int vemb_v16_protocol::write_arbitrary_command(const command_arg *arg)
+{
+    (void)arg;
+    assert(0);
+    return -1;
+}
+
+int vemb_v16_protocol::write_arbitrary_command(const char *val, int val_len)
+{
+    (void)val;
+    (void)val_len;
+    assert(0);
+    return -1;
+}
+
 class abstract_protocol *protocol_factory(enum PROTOCOL_TYPE type)
 {
     if (is_redis_protocol(type)) {
@@ -1254,6 +1656,8 @@ class abstract_protocol *protocol_factory(enum PROTOCOL_TYPE type)
         return new memcache_text_protocol();
     } else if (type == PROTOCOL_MEMCACHE_BINARY) {
         return new memcache_binary_protocol();
+    } else if (type == PROTOCOL_VEMB_V16) {
+        return new vemb_v16_protocol();
     } else {
         benchmark_error_log("Error: unknown protocol type: %d.\n", type);
         return NULL;

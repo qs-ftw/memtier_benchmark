@@ -151,6 +151,8 @@ object_generator::object_generator(size_t n_key_iterators/*= OBJECT_GENERATOR_KE
     m_key_stddev(0),
     m_key_median(0),
     m_value_buffer(NULL),
+    m_vector_buffer(NULL),
+    m_vector_dim(0),
     m_random_fd(-1),
     m_value_buffer_size(0),
     m_value_buffer_mutation_pos(0)
@@ -190,6 +192,8 @@ object_generator::~object_generator()
 {
     if (m_value_buffer != NULL)
         free(m_value_buffer);
+    if (m_vector_buffer != NULL)
+        free(m_vector_buffer);
     if (m_data_size_type == data_size_weighted &&
         m_data_size.size_list != NULL) {
         delete m_data_size.size_list;
@@ -342,6 +346,15 @@ void object_generator::set_key_range(unsigned long long key_min, unsigned long l
     m_key_max = key_max;
 }
 
+void object_generator::set_key_zipfian(double s) { m_key_zipfian_s = s; }
+
+unsigned long long object_generator::zipfian_distribution(unsigned long long min, unsigned long long max, double s) {
+    unsigned long long n = max - min + 1;
+    double u = (double)m_random.get_random() / (double)m_random.get_random_max();
+    double p = pow(u, 1.0 / s);
+    return min + (unsigned long long)(p * n) % n;
+}
+
 void object_generator::set_key_distribution(double key_stddev, double key_median)
 {
     m_key_stddev = key_stddev;
@@ -363,13 +376,15 @@ unsigned long long object_generator::normal_distribution(unsigned long long r_mi
 
 unsigned long long object_generator::get_key_index(int iter)
 {
-    assert(iter < static_cast<int>(m_next_key.size()) && iter >= OBJECT_GENERATOR_KEY_GAUSSIAN);
+    assert(iter < static_cast<int>(m_next_key.size()) && iter >= OBJECT_GENERATOR_KEY_ZIPFIAN);
 
     unsigned long long k;
     if (iter==OBJECT_GENERATOR_KEY_RANDOM) {
         k = random_range(m_key_min, m_key_max);
     } else if(iter==OBJECT_GENERATOR_KEY_GAUSSIAN) {
         k = normal_distribution(m_key_min, m_key_max, m_key_stddev, m_key_median);
+    } else if(iter==OBJECT_GENERATOR_KEY_ZIPFIAN) {
+        k = zipfian_distribution(m_key_min, m_key_max, m_key_zipfian_s);
     } else {
         if (m_next_key[iter] < m_key_min)
             m_next_key[iter] = m_key_min;
@@ -391,7 +406,37 @@ const char* object_generator::get_key_prefix() {
     return m_key_prefix;
 }
 
+void object_generator::set_vector_dim(uint32_t dim)
+{
+    m_vector_dim = dim;
+    if (dim > 0)
+        alloc_vector_buffer();
+}
+
+void object_generator::alloc_vector_buffer(void)
+{
+    if (m_vector_buffer != NULL)
+        free(m_vector_buffer), m_vector_buffer = NULL;
+
+    if (m_vector_dim == 0)
+        return;
+
+    m_vector_buffer = (float*)malloc(m_vector_dim * sizeof(float));
+    assert(m_vector_buffer != NULL);
+
+    for (uint32_t i = 0; i < m_vector_dim; i++) {
+        // Generate random float in range [-1.0, 1.0]
+        m_vector_buffer[i] = ((float)(m_random.get_random() % 2000000) / 1000000.0f) - 1.0f;
+    }
+}
+
 const char* object_generator::get_value(unsigned long long key_index, unsigned int *len) {
+    // VEMB vector mode
+    if (m_vector_dim > 0 && m_vector_buffer != NULL) {
+        *len = m_vector_dim * sizeof(float);
+        return (const char*)m_vector_buffer;
+    }
+
     // compute size
     unsigned int new_size = 0;
     if (m_data_size_type == data_size_fixed) {

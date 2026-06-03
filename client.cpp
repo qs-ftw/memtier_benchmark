@@ -100,7 +100,7 @@ bool client::setup_client(benchmark_config *config, abstract_protocol *protocol,
 }
 
 client::client(client_group* group) :
-        m_event_base(NULL), m_initialized(false), m_end_set(false), m_config(NULL),
+        m_event_base(NULL), m_initialized(false), m_start_set(false), m_end_set(false), m_config(NULL),
         m_obj_gen(NULL), m_stats(group->get_config()), m_reqs_processed(0), m_reqs_generated(0),
         m_set_ratio_count(0), m_get_ratio_count(0),
         m_arbitrary_command_ratio_count(0), m_executed_command_index(0),
@@ -118,7 +118,7 @@ client::client(client_group* group) :
 
 client::client(struct event_base *event_base, benchmark_config *config,
                abstract_protocol *protocol, object_generator *obj_gen) :
-        m_event_base(NULL), m_initialized(false), m_end_set(false), m_config(NULL),
+        m_event_base(NULL), m_initialized(false), m_start_set(false), m_end_set(false), m_config(NULL),
         m_obj_gen(NULL), m_stats(config), m_reqs_processed(0), m_reqs_generated(0),
         m_set_ratio_count(0), m_get_ratio_count(0),
         m_arbitrary_command_ratio_count(0), m_executed_command_index(0),
@@ -216,10 +216,11 @@ bool client::finished(void)
 }
 
 void client::set_start_time() {
+    if (m_start_set) return;
     struct timeval now;
-
     gettimeofday(&now, NULL);
     m_stats.set_start_time(&now);
+    m_start_set = true;
 }
 
 void client::set_end_time() {
@@ -436,6 +437,7 @@ int client::prepare(void)
 void client::handle_response(unsigned int conn_id, struct timeval timestamp,
                              request *request, protocol_response *response)
 {
+
     if (response->is_error()) {
         benchmark_error_log("server %s handle error response: %s\n",
                             m_connections[conn_id]->get_readable_id(),
@@ -611,6 +613,9 @@ int client_group::create_clients(int num)
 
         if (m_config->cluster_mode)
             c = new cluster_client(this);
+        else if (m_config->protocol == PROTOCOL_VEMB_V16 &&
+                 m_config->vemb_v16_endpoints != NULL)
+            c = new vemb_v16_multi_client(this);
         else
             c = new client(this);
 

@@ -49,6 +49,7 @@
 #include "memtier_benchmark.h"
 #include "connections_manager.h"
 #include "event2/bufferevent.h"
+#include "protocol.h"
 
 #ifdef USE_TLS
 #include <openssl/ssl.h>
@@ -270,7 +271,7 @@ int shard_connection::connect(struct connect_info* addr) {
     // set required setup commands
     m_authentication = m_config->authenticate ? setup_none : setup_done;
     m_db_selection = m_config->select_db ? setup_none : setup_done;
-    m_hello = (m_config->protocol == PROTOCOL_RESP2 || m_config->protocol == PROTOCOL_RESP3) ? setup_none : setup_done;
+    m_hello = (m_config->protocol == PROTOCOL_RESP2 || m_config->protocol == PROTOCOL_RESP3 || m_config->protocol == PROTOCOL_VEMB_V16) ? setup_none : setup_done;
 
     // setup socket
     int sockfd = setup_socket(addr);
@@ -393,7 +394,11 @@ void shard_connection::send_conn_setup_commands(struct timeval timestamp) {
 
     if (m_hello == setup_none) {
         benchmark_debug_log("sending HELLO command.\n");
-        m_protocol->configure_protocol(m_config->protocol);
+        if (m_config->protocol == PROTOCOL_VEMB_V16) {
+            ((vemb_v16_protocol*)m_protocol)->write_hello();
+        } else {
+            m_protocol->configure_protocol(m_config->protocol);
+        }
         push_req(new request(rt_hello, 0, &timestamp, 0));
         m_hello = setup_sent;
     }
@@ -416,6 +421,23 @@ void shard_connection::process_response(void)
 
     struct timeval now;
     gettimeofday(&now, NULL);
+
+    // VEMB V16: handle WELCOME response before normal response loop
+    if (m_config->protocol == PROTOCOL_VEMB_V16 && m_hello == setup_sent) {
+        int welcome_ret = ((vemb_v16_protocol*)m_protocol)->parse_welcome();
+        if (welcome_ret > 0) {
+            m_hello = setup_done;
+            request* req = pop_req();
+            delete req;
+        } else if (welcome_ret < 0) {
+            benchmark_error_log("error: VEMB WELCOME parsing failed, disconnecting.\n");
+            disconnect();
+            return;
+        } else {
+            // WELCOME not fully received yet
+            return;
+        }
+    }
 
     while ((ret = m_protocol->parse_response()) > 0) {
         bool error = false;
@@ -483,7 +505,9 @@ void shard_connection::process_response(void)
     }
 
     if (ret == -1) {
-        benchmark_error_log("error: response parsing failed.\n");
+        benchmark_error_log("error: response parsing failed, disconnecting.\n");
+        disconnect();
+        return;
     }
 
     if (m_config->reconnect_interval > 0 && responses_handled) {

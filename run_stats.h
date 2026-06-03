@@ -93,6 +93,7 @@ protected:
 
     struct timeval m_start_time;
     struct timeval m_end_time;
+    unsigned int m_n_merged;
 
     totals m_totals;
 

@@ -48,6 +48,7 @@
 #include "memtier_benchmark.h"
 #include "obj_gen.h"
 #include "shard_connection.h"
+#include "../hpc-redis/clients/c/vemb_v16_client_sdk.h"
 
 #define KEY_INDEX_QUEUE_MAX_SIZE 1000000
 
@@ -496,5 +497,276 @@ void cluster_client::handle_response(unsigned int conn_id, struct timeval timest
 
     // continue with base class
     client::handle_response(conn_id, timestamp, request, response);
+}
+
+/////////////////////////////////////////////////////////////////////////
+// VEMB V16 Multi-Endpoint Client
+/////////////////////////////////////////////////////////////////////////
+
+vemb_v16_multi_client::vemb_v16_multi_client(client_group* group) : client(group),
+    m_create_request_depth(0)
+{
+    if (m_config->vemb_v16_endpoints) {
+        const char *s = m_config->vemb_v16_endpoints;
+        const char *start = s;
+        while (*s) {
+            if (*s == ',') {
+                if (s != start) {
+                    m_endpoints.push_back(std::string(start, s - start));
+                }
+                start = s + 1;
+            }
+            s++;
+        }
+        if (s != start) {
+            m_endpoints.push_back(std::string(start, s - start));
+        }
+    }
+
+    for (size_t i = 0; i < m_endpoints.size(); i++) {
+        m_endpoint_ptrs.push_back(m_endpoints[i].c_str());
+    }
+}
+
+vemb_v16_multi_client::~vemb_v16_multi_client()
+{
+    for (unsigned int i = 0; i < m_key_index_pools.size(); i++) {
+        delete m_key_index_pools[i];
+    }
+    m_key_index_pools.clear();
+}
+
+shard_connection* vemb_v16_multi_client::create_shard_connection(abstract_protocol* abs_protocol)
+{
+    shard_connection* sc = new shard_connection(m_connections.size(), this,
+                                                m_config, m_event_base,
+                                                abs_protocol);
+    assert(sc != NULL);
+
+    m_connections.push_back(sc);
+
+    key_index_pool* key_idx_pool = new key_index_pool;
+    assert(key_idx_pool != NULL);
+
+    m_key_index_pools.push_back(key_idx_pool);
+    assert(m_connections.size() == m_key_index_pools.size());
+
+    return sc;
+}
+
+static bool vemb_parse_endpoint(const char *ep, char *host, size_t host_cap,
+                                unsigned short *port)
+{
+    const char *colon = strrchr(ep, ':');
+    if (!colon || colon == ep)
+        return false;
+
+    size_t host_len = (size_t)(colon - ep);
+    if (host_len == 0 || host_len >= host_cap)
+        return false;
+
+    memcpy(host, ep, host_len);
+    host[host_len] = '\0';
+
+    char *endptr = NULL;
+    long p = strtol(colon + 1, &endptr, 10);
+    if (endptr == colon + 1 || *endptr != '\0' || p <= 0 || p > 65535)
+        return false;
+
+    *port = (unsigned short)p;
+    return true;
+}
+
+bool vemb_v16_multi_client::connect_shard_connection(shard_connection* sc,
+                                                     const char* address,
+                                                     unsigned short port)
+{
+    if (m_key_index_pools[sc->get_id()]->size()) {
+        key_index_pool empty_queue;
+        std::swap(*m_key_index_pools[sc->get_id()], empty_queue);
+    }
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", port);
+    sc->set_address_port(address, port_str);
+
+    struct connect_info ci;
+    struct addrinfo *addr_info;
+    struct addrinfo hints;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_flags = AI_PASSIVE;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+
+    int res = getaddrinfo(address, port_str, &hints, &addr_info);
+    if (res != 0) {
+        benchmark_error_log("connect: resolve error: %s\n", gai_strerror(res));
+        return false;
+    }
+
+    ci.ci_family = addr_info->ai_family;
+    ci.ci_socktype = addr_info->ai_socktype;
+    ci.ci_protocol = addr_info->ai_protocol;
+    assert(addr_info->ai_addrlen <= sizeof(ci.addr_buf));
+    memcpy(ci.addr_buf, addr_info->ai_addr, addr_info->ai_addrlen);
+    ci.ci_addr = (struct sockaddr *) ci.addr_buf;
+    ci.ci_addrlen = addr_info->ai_addrlen;
+    freeaddrinfo(addr_info);
+
+    return sc->connect(&ci) == 0;
+}
+
+int vemb_v16_multi_client::connect(void)
+{
+    if (m_endpoint_ptrs.empty()) {
+        return client::connect();
+    }
+
+    // main connection is already created by the base client
+    shard_connection* main_sc = MAIN_CONNECTION;
+    assert(main_sc != NULL);
+
+    char host[64];
+    unsigned short port;
+    if (!vemb_parse_endpoint(m_endpoint_ptrs[0], host, sizeof(host), &port))
+        return -1;
+
+    key_index_pool* main_pool = new key_index_pool;
+    m_key_index_pools.push_back(main_pool);
+
+    if (!connect_shard_connection(main_sc, host, port)) {
+        return -1;
+    }
+
+    for (size_t i = 1; i < m_endpoint_ptrs.size(); i++) {
+        if (!vemb_parse_endpoint(m_endpoint_ptrs[i], host, sizeof(host), &port))
+            return -1;
+
+        shard_connection* sc = create_shard_connection(main_sc->get_protocol());
+        if (!connect_shard_connection(sc, host, port)) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+void vemb_v16_multi_client::disconnect(void)
+{
+    unsigned int conn_size = m_connections.size();
+
+    for (unsigned int i = 0; i < m_connections.size(); i++) {
+        m_connections[i]->disconnect();
+    }
+
+    for (unsigned int i = conn_size - 1; i > 0; i--) {
+        shard_connection* sc = m_connections.back();
+        m_connections.pop_back();
+        delete sc;
+    }
+}
+
+get_key_response vemb_v16_multi_client::get_key_for_conn(unsigned int command_index,
+                                                          unsigned int conn_id,
+                                                          unsigned long long* key_index)
+{
+    if (!m_key_index_pools[conn_id]->empty()) {
+        *key_index = m_key_index_pools[conn_id]->front();
+        m_obj_gen->generate_key(*key_index);
+        m_key_index_pools[conn_id]->pop();
+        return available_for_conn;
+    }
+
+    /* Generate a key and route it to the correct backend.  If the routed
+     * backend is disconnected, retry a few times so that a single failed
+     * endpoint cannot deadlock the client.  When we queue a key for another
+     * backend, wake that backend up so it can drain its queue even if no
+     * response is currently pending on it. */
+    for (int retry = 0; retry < 16; retry++) {
+        client::get_key_for_conn(command_index, conn_id, key_index);
+
+        const char *key = m_obj_gen->get_key();
+        int backend_idx = -1;
+        if (vemb_v16_route_key(m_endpoint_ptrs.data(),
+                               (int)m_endpoint_ptrs.size(),
+                               key, &backend_idx) != 0) {
+            return not_available;
+        }
+
+        if ((unsigned int)backend_idx == conn_id) {
+            return available_for_conn;
+        }
+
+        if (m_connections[backend_idx]->get_connection_state() == conn_disconnected) {
+            continue;
+        }
+
+        key_index_pool* key_idx_pool = m_key_index_pools[backend_idx];
+        if (key_idx_pool->size() >= KEY_INDEX_QUEUE_MAX_SIZE)
+            return not_available;
+
+        key_idx_pool->push(command_index);
+        key_idx_pool->push(*key_index);
+
+        /* Wake the target connection so it can drain the newly queued key.
+         * Guard recursion depth to avoid unbounded stack in pathological
+         * cross-routing cases. */
+        if (m_create_request_depth < 4) {
+            m_connections[backend_idx]->wake_pipeline();
+        }
+
+        return available_for_other_conn;
+    }
+
+    return not_available;
+}
+
+void vemb_v16_multi_client::create_request(struct timeval timestamp, unsigned int conn_id)
+{
+    m_create_request_depth++;
+
+    if (m_key_index_pools[conn_id]->empty()) {
+        client::create_request(timestamp, conn_id);
+        m_create_request_depth--;
+        return;
+    }
+
+    unsigned int pool_size = m_key_index_pools[conn_id]->size();
+    unsigned int command_index = m_key_index_pools[conn_id]->front();
+    m_key_index_pools[conn_id]->pop();
+
+    if (m_config->arbitrary_commands->is_defined())
+        client::create_arbitrary_request(command_index, timestamp, conn_id);
+    else if (command_index == SET_CMD_IDX)
+        create_set_request(timestamp, conn_id);
+    else if (command_index == GET_CMD_IDX)
+        create_get_request(timestamp, conn_id);
+    else
+        assert(!"Unexpected command index");
+
+    assert(m_key_index_pools[conn_id]->size() == pool_size - 2);
+
+    m_create_request_depth--;
+}
+
+bool vemb_v16_multi_client::hold_pipeline(unsigned int conn_id)
+{
+    if (m_connections[conn_id]->get_connection_state() == conn_disconnected) {
+        return true;
+    }
+
+    /* A connection with queued keys must be allowed to drain them even after
+     * the global request budget has been consumed, otherwise cross-routed keys
+     * deadlock and the benchmark never finishes. */
+    if (!m_key_index_pools[conn_id]->empty()) {
+        return false;
+    }
+
+    if (m_config->requests && m_reqs_generated >= m_config->requests) {
+        return true;
+    }
+
+    return false;
 }
 

@@ -29,7 +29,9 @@ memtier_benchmark_CPPFLAGS = \
 	$(LIBEVENT_CFLAGS) \
 	$(LIBEVENT_OPENSSL_CFLAGS) \
 	$(LIBCRYPTO_CFLAGS) \
-	$(LIBSSL_CFLAGS)
+	$(LIBSSL_CFLAGS) \
+	-I$(top_srcdir)/../hpc-redis/src \
+	-I$(top_srcdir)/../hpc-redis/clients/c
 memtier_benchmark_SOURCES = \
 	memtier_benchmark.cpp memtier_benchmark.h \
 	client.cpp client.h \
@@ -45,6 +47,8 @@ memtier_benchmark_SOURCES = \
 	config_types.cpp config_types.h \
 	deps/hdr_histogram/hdr_histogram_log.c deps/hdr_histogram/hdr_histogram_log.h deps/hdr_histogram/byteorder.h \
 	deps/hdr_histogram/hdr_histogram.c deps/hdr_histogram/hdr_histogram.h \
+	vemb_v16_client_sdk.c \
+	vemb_v16_net.c \
 	deps/hdr_histogram/hdr_time.c deps/hdr_histogram/hdr_time.h deps/hdr_histogram/hdr_encoding.c deps/hdr_histogram/hdr_encoding.h
 
 memtier_benchmark_LDADD = \

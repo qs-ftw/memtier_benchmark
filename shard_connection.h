@@ -132,6 +132,10 @@ public:
         return m_connection_state;
     }
 
+    void wake_pipeline(void) {
+        fill_pipeline();
+    }
+
 private:
     void setup_event(int sockfd);
     int setup_socket(struct connect_info* addr);
