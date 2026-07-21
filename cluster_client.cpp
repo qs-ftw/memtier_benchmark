@@ -48,7 +48,7 @@
 #include "memtier_benchmark.h"
 #include "obj_gen.h"
 #include "shard_connection.h"
-#include "../hpc-redis/clients/c/vemb_v16_client_sdk.h"
+#include "vemb_v16_client_sdk.h"
 
 #define KEY_INDEX_QUEUE_MAX_SIZE 1000000
 

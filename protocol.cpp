@@ -36,7 +36,7 @@
 #include "memtier_benchmark.h"
 #include "libmemcached_protocol/binary.h"
 
-#include "../hpc-redis/clients/c/vemb_v16_client_sdk.h"
+#include "vemb_v16_client_sdk.h"
 
 /////////////////////////////////////////////////////////////////////////
 

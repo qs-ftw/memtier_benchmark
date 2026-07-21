@@ -302,8 +302,6 @@ static void config_init_defaults(struct benchmark_config *cfg)
     }
     if (!cfg->key_pattern)
         cfg->key_pattern = "R:R";
-    if (!cfg->key_zipfian_s)
-        cfg->key_zipfian_s = 0.99;
     if (!cfg->data_size_pattern)
         cfg->data_size_pattern = "R";
     if (cfg->requests == (unsigned long long)-1) {
@@ -1083,6 +1081,8 @@ void usage() {
             "                                 (default is key range / 6)\n"
             "      --key-median               The median point used in the Gaussian distribution\n"
             "                                 (default is the center of the key range)\n"
+            "      --key-zipfian-s=S          The skew factor s for the Zipf distribution (use with --key-pattern=Z:Z)\n"
+            "                                 (default is 0.99, 1.0 = classic Zipf, larger = more skew)\n"
             "\n"
             "VEMB V16 Options:\n"
             "      --vemb-v16-dim=DIM         Vector dimension for vemb_v16 protocol (default: 0)\n"
@@ -1652,6 +1652,14 @@ int main(int argc, char *argv[])
             usage();
         }
         obj_gen->set_key_distribution(cfg.key_stddev, cfg.key_median);
+    }
+    if (cfg.key_pattern[key_pattern_set]=='Z' || cfg.key_pattern[key_pattern_get]=='Z') {
+        if (cfg.key_zipfian_s <= 0)
+            cfg.key_zipfian_s = 0.99;
+        obj_gen->set_key_zipfian(cfg.key_zipfian_s);
+    } else if (cfg.key_zipfian_s > 0) {
+        fprintf(stderr, "error: key-zipfian-s is only allowed together with key-pattern set to Z.\n");
+        usage();
     }
     if (cfg.protocol == PROTOCOL_VEMB_V16 && cfg.vemb_v16_dim > 0) {
         obj_gen->set_vector_dim(cfg.vemb_v16_dim);
